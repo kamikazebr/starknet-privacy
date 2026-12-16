@@ -50,6 +50,15 @@ pub struct RpcConfig {
     /// Maximum number of events per `starknet_getEvents` page.
     /// The RPC spec allows up to 1024.
     pub event_page_size: usize,
+    /// Haven fork: a `get_events` window wider than this many blocks is read
+    /// as consecutive segments of this size, several at a time. Providers page
+    /// `starknet_getEvents` by block range (Alchemy: 10,000 blocks per page,
+    /// even with no match), so one wide window is otherwise a long chain of
+    /// serial round trips. `0` turns splitting off.
+    pub event_segment_blocks: usize,
+    /// Haven fork: how many segments of one window are read at once. Each
+    /// round trip still takes a permit of `max_concurrent_requests`.
+    pub event_scan_parallelism: usize,
 }
 
 impl Default for RpcConfig {
@@ -62,6 +71,8 @@ impl Default for RpcConfig {
             max_idle_per_host: 10,
             max_batch_size: 100,
             event_page_size: 1024,
+            event_segment_blocks: 10_000,
+            event_scan_parallelism: 8,
         }
     }
 }

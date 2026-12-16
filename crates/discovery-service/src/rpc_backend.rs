@@ -7,6 +7,7 @@ use discovery_core::events_backend::RawEventAccess;
 use discovery_core::storage_backend::{
     RawStorageAccess, StorageBackend, StorageError, StorageSnapshot,
 };
+use futures::{StreamExt, TryStreamExt};
 use serde::{de::DeserializeOwned, Serialize};
 use starknet_core::types::{
     requests::GetStorageAtRequest, AddressFilter, BlockId, BlockStatus, BlockTag,
@@ -142,6 +143,8 @@ struct RpcBackendInner {
     head: RwLock<Option<ChainHead>>,
     max_batch_size: usize,
     event_page_size: usize,
+    event_segment_blocks: usize,
+    event_scan_parallelism: usize,
     /// Haven fork: without WS, the head fetched over RPC, reused for
     /// `HEAD_TTL` so a burst of requests (the SDK's pagination POSTs, several
     /// users) pays one `getBlockWithTxHashes(latest)`, not one each.
@@ -198,6 +201,8 @@ impl RpcBackend {
                 head: RwLock::new(None),
                 max_batch_size: config.max_batch_size,
                 event_page_size: config.event_page_size,
+                event_segment_blocks: config.event_segment_blocks,
+                event_scan_parallelism: config.event_scan_parallelism.max(1),
                 polled_head: moka::sync::Cache::builder()
                     .max_capacity(1)
                     .time_to_live(HEAD_TTL)
@@ -253,7 +258,9 @@ impl RpcBackend {
             .map_err(|e| RpcBackendError::Request(e.to_string()))?;
         Ok(match block {
             MaybePreConfirmedBlockWithTxHashes::Block(b) => {
-                self.inner.block_numbers.insert(b.block_hash, b.block_number);
+                self.inner
+                    .block_numbers
+                    .insert(b.block_hash, b.block_number);
                 b.block_number
             }
             MaybePreConfirmedBlockWithTxHashes::PreConfirmedBlock(b) => b.block_number,
@@ -416,15 +423,91 @@ impl RawEventAccess for RpcSnapshot {
             keys[..end].to_vec()
         };
 
+        let keys = if trimmed_keys.is_empty() {
+            None
+        } else {
+            Some(trimmed_keys)
+        };
+
+        // Haven fork: a wide window is read as segments, several at a time.
+        // Segments tile the window in block order without overlap, and their
+        // results are concatenated in that order, so the caller gets the same
+        // events, in the same order, as from one serial scan.
+        let segments = self.event_segments(from_block, to_block);
+        let mut all_events = if segments.len() <= 1 {
+            self.scan_events(&keys, from_block, to_block).await?
+        } else {
+            let pages: Vec<Vec<EmittedEvent>> = futures::stream::iter(
+                segments
+                    .into_iter()
+                    .map(|(from, to)| self.scan_events(&keys, from, to)),
+            )
+            .buffered(self.backend.inner.event_scan_parallelism)
+            .try_collect()
+            .await?;
+            pages.into_iter().flatten().collect()
+        };
+
+        patch_pre_confirmed_block_number(self.block_number, &mut all_events);
+
+        Ok(all_events)
+    }
+
+    fn block_id(&self) -> BlockId {
+        self.block_id
+    }
+
+    fn block_number(&self) -> u64 {
+        self.block_number
+    }
+}
+
+impl RpcSnapshot {
+    /// Haven fork: the segments `get_events` reads `[from_block, to_block]` as.
+    ///
+    /// Only a numeric window is split. A window topped by the snapshot's own
+    /// tag (a fresh history page pinned to `PreConfirmed`) is split over the
+    /// snapshot's block number, and the topmost segment keeps the tag so
+    /// head-of-chain events stay included. Anything else is one segment.
+    fn event_segments(&self, from_block: BlockId, to_block: BlockId) -> Vec<(BlockId, BlockId)> {
+        let segment_blocks = self.backend.inner.event_segment_blocks as u64;
+        let BlockId::Number(from) = from_block else {
+            return vec![(from_block, to_block)];
+        };
+        let to = match to_block {
+            BlockId::Number(to) => to,
+            _ if to_block == self.block_id => self.block_number,
+            _ => return vec![(from_block, to_block)],
+        };
+        if segment_blocks == 0 || to < from || to - from < segment_blocks {
+            return vec![(from_block, to_block)];
+        }
+        let mut segments = Vec::new();
+        let mut start = from;
+        loop {
+            let end = start.saturating_add(segment_blocks - 1);
+            if end >= to {
+                segments.push((BlockId::Number(start), to_block));
+                return segments;
+            }
+            segments.push((BlockId::Number(start), BlockId::Number(end)));
+            start = end + 1;
+        }
+    }
+
+    /// One serial `starknet_getEvents` scan of a window, following the node's
+    /// continuation tokens until the window is exhausted.
+    async fn scan_events(
+        &self,
+        keys: &Option<Vec<Vec<Felt>>>,
+        from_block: BlockId,
+        to_block: BlockId,
+    ) -> Result<Vec<EmittedEvent>, StorageError> {
         let filter = EventFilter {
             from_block: Some(from_block),
             to_block: Some(to_block),
             address: Some(AddressFilter::Single(self.contract_address)),
-            keys: if trimmed_keys.is_empty() {
-                None
-            } else {
-                Some(trimmed_keys)
-            },
+            keys: keys.clone(),
         };
 
         let mut all_events = Vec::new();
@@ -452,17 +535,7 @@ impl RawEventAccess for RpcSnapshot {
             }
         }
 
-        patch_pre_confirmed_block_number(self.block_number, &mut all_events);
-
         Ok(all_events)
-    }
-
-    fn block_id(&self) -> BlockId {
-        self.block_id
-    }
-
-    fn block_number(&self) -> u64 {
-        self.block_number
     }
 }
 
