@@ -321,6 +321,10 @@ where
     }
 }
 
+// Haven fork: a span names the read in the logs. Requests that arrive through
+// the OHTTP relay log `path` as `<unmatched>`, so without it their RPC round
+// trips (`rpc_timing`) cannot be told apart from the sync reads'.
+#[tracing::instrument(name = "history", skip_all)]
 async fn history_impl<B>(
     state: &AppState<B>,
     request: HistoryRequest,
