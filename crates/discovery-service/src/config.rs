@@ -603,8 +603,10 @@ host = "127.0.0.1:8080"
 
     #[test]
     fn test_rpc_url_lists_one_or_several_endpoints() {
-        let mut rpc = RpcConfig::default();
-        rpc.url = "http://a".to_string();
+        let mut rpc = RpcConfig {
+            url: "http://a".to_string(),
+            ..RpcConfig::default()
+        };
         assert_eq!(rpc.urls(), vec!["http://a"]);
         rpc.url = " http://a , http://b,, ".to_string();
         assert_eq!(rpc.urls(), vec!["http://a", "http://b"]);

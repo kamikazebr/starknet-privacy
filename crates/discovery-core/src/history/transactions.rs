@@ -10,6 +10,7 @@ use starknet_types_core::felt::Felt;
 use tracing::{debug, trace};
 
 use super::notes::BufferedNoteScanner;
+use super::read_ahead::ReadAhead;
 use super::types::{HistoryCursor, HistoryNote, HistoryTransaction};
 use crate::discovery::{
     DiscoveryError, COST_BLOCK_EVENTS_QUERY, COST_EVENTS_CHUNK, COST_NOTE, COST_PUBLIC_KEY,
@@ -54,6 +55,27 @@ pub async fn fetch_transactions<B: IViews + IEvents>(
     max_transactions: usize,
     budget: &IoBudget,
 ) -> Result<Vec<HistoryTransaction>, DiscoveryError> {
+    scan_page(
+        backend,
+        user_address,
+        cursor,
+        max_transactions,
+        budget,
+        true,
+    )
+    .await
+}
+
+/// One history page. `read_ahead` off is the scan with no read-ahead, every
+/// read in turn: the reference the read-ahead must match.
+async fn scan_page<B: IViews + IEvents>(
+    backend: &B,
+    user_address: Felt,
+    cursor: &mut HistoryCursor,
+    max_transactions: usize,
+    budget: &IoBudget,
+    read_ahead_enabled: bool,
+) -> Result<Vec<HistoryTransaction>, DiscoveryError> {
     debug!(
         num_subchannels = cursor.subchannels.len(),
         begin_block_number = ?cursor.begin_block_number,
@@ -69,10 +91,23 @@ pub async fn fetch_transactions<B: IViews + IEvents>(
     let mut budget_error: Option<DiscoveryError> = None;
     let mut scanner_complete = false;
 
+    // Haven fork: the scan below reads through `read_ahead`, which fetches its
+    // next note blocks' reads at once before each step that needs them. The
+    // scan itself is unchanged (see `read_ahead`).
+    let read_ahead = ReadAhead::new(backend, user_address, read_ahead_enabled);
+    let backend = &read_ahead;
+    let mut reading_ahead = read_ahead_enabled;
+
     loop {
         if transactions.len() >= max_transactions {
             trace!("history: hit max_transactions limit");
             break;
+        }
+
+        if reading_ahead && read_ahead.wants_more(cursor) {
+            reading_ahead = read_ahead
+                .prefetch(cursor, max_transactions - transactions.len(), budget)
+                .await;
         }
 
         match process_next_block(
@@ -1723,5 +1758,292 @@ mod tests {
         assert!(result[1].registered_pubkey.is_none());
         assert_eq!(result[2].block_number, 5);
         assert_eq!(result[2].registered_pubkey, Some(PUBKEY));
+    }
+
+    // -- Haven fork: read-ahead equivalence --
+
+    /// A history backend that counts its round trips.
+    struct CountingBackend {
+        inner: MockHistoryBackend,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl RawStorageAccess for CountingBackend {
+        async fn read_slot(&self, slot: Felt) -> Result<Felt, StorageError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.read_slot(slot).await
+        }
+
+        async fn read_slots(&self, slots: Vec<Felt>) -> Result<Vec<Felt>, StorageError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.read_slots(slots).await
+        }
+
+        async fn read_slots_with_block(
+            &self,
+            slots: Vec<Felt>,
+        ) -> Result<Vec<StorageResult>, StorageError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.read_slots_with_block(slots).await
+        }
+    }
+
+    #[async_trait]
+    impl RawEventAccess for CountingBackend {
+        async fn get_events(
+            &self,
+            keys: &[Vec<Felt>],
+            from_block: BlockId,
+            to_block: BlockId,
+        ) -> Result<Vec<EmittedEvent>, StorageError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get_events(keys, from_block, to_block).await
+        }
+
+        fn block_id(&self) -> BlockId {
+            RawEventAccess::block_id(&self.inner)
+        }
+
+        fn block_number(&self) -> u64 {
+            RawEventAccess::block_number(&self.inner)
+        }
+    }
+
+    /// Deterministic generator for the scenarios (no `rand` in this crate).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % bound.max(1)
+        }
+    }
+
+    /// A random account: 1–4 subchannels of 0–12 notes each, note blocks
+    /// that repeat within and across subchannels, gap withdrawals (some in
+    /// note blocks, some in note transactions), deposits, notes without
+    /// their event, and a registration.
+    fn random_scenario(seed: u64) -> (MockHistoryBackend, HistoryCursor) {
+        let mut rng = Lcg(seed);
+        let mut storage = MockBackend::empty();
+        let mut events = Vec::new();
+        let mut subchannels = Vec::new();
+        let mut note_blocks = Vec::new();
+        let tx = |n: u64| Felt::from(0x10_0000 + n);
+        let mut next_tx = 0u64;
+        for s in 0..(1 + rng.next(4)) {
+            let key = SecretFelt::new(Felt::from(0xC000 + s));
+            let count = rng.next(13);
+            let mut block = 900 - rng.next(40);
+            for index in (0..count).rev() {
+                // Descending blocks; a repeat keeps two notes in one block.
+                if rng.next(4) != 0 {
+                    block = block.saturating_sub(1 + rng.next(60)).max(20);
+                }
+                let note_id = compute_note_id(&key, TOKEN, index);
+                storage.insert_with_block(storage_slots::notes(note_id), PACKED, block);
+                note_blocks.push(block);
+                if rng.next(8) != 0 {
+                    next_tx += 1;
+                    let hash = tx(next_tx);
+                    events.push(enc_note_created_event(note_id, block, hash));
+                    if rng.next(3) == 0 {
+                        events.push(deposit_event(5, block, hash));
+                    }
+                    if rng.next(5) == 0 {
+                        events.push(withdrawal_event(6, block, hash));
+                    }
+                }
+            }
+            subchannels.push(HistorySubchannel {
+                channel_key: key,
+                token: TOKEN,
+                channel_kind: ChannelKind::Incoming,
+                counterparty: Felt::from_hex_unchecked("0xBEEF"),
+                next_index: count.checked_sub(1),
+            });
+        }
+        for _ in 0..rng.next(20) {
+            next_tx += 1;
+            let block = if !note_blocks.is_empty() && rng.next(4) == 0 {
+                note_blocks[rng.next(note_blocks.len() as u64) as usize]
+            } else {
+                10 + rng.next(990)
+            };
+            events.push(withdrawal_event(7, block, tx(next_tx)));
+        }
+        let mut storage_with_key = storage;
+        if rng.next(2) == 0 {
+            storage_with_key.insert_with_block(storage_slots::public_key(ADDRESS), PUBKEY, 15);
+            events.push(viewing_key_set_event(ADDRESS, PUBKEY, 15, TX_HASH_REG));
+        }
+        let cursor = HistoryCursor {
+            subchannels,
+            begin_block_number: if rng.next(2) == 0 { None } else { Some(980) },
+            history_complete: false,
+        };
+        (
+            MockHistoryBackend {
+                storage: storage_with_key,
+                events: MockEventBackend::new(events),
+            },
+            cursor,
+        )
+    }
+
+    fn canonical(page: &[HistoryTransaction]) -> String {
+        let mut page = page.to_vec();
+        page.sort_by_key(|tx| (std::cmp::Reverse(tx.block_number), tx.transaction_hash));
+        format!("{page:?}")
+    }
+
+    /// Pages until complete (or an error), with read-ahead on or off.
+    /// Returns every page's outcome and the cursor after it, and the round
+    /// trips spent.
+    async fn run_pages(
+        backend: &MockHistoryBackend,
+        mut cursor: HistoryCursor,
+        max_transactions: usize,
+        budget: usize,
+        read_ahead: bool,
+    ) -> (Vec<String>, usize) {
+        let counting = CountingBackend {
+            inner: MockHistoryBackend {
+                storage: backend.storage.clone(),
+                events: backend.events.clone(),
+            },
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let mut pages = Vec::new();
+        for _ in 0..60 {
+            let result = scan_page(
+                &counting,
+                ADDRESS,
+                &mut cursor,
+                max_transactions,
+                &IoBudget::new(budget),
+                read_ahead,
+            )
+            .await;
+            let line = match &result {
+                Ok(page) => format!(
+                    "ok {} | begin {:?} complete {} next {:?}",
+                    canonical(page),
+                    cursor.begin_block_number,
+                    cursor.history_complete,
+                    cursor
+                        .subchannels
+                        .iter()
+                        .map(|subchannel| subchannel.next_index)
+                        .collect::<Vec<_>>()
+                ),
+                Err(error) => format!("err {error:?}"),
+            };
+            pages.push(line);
+            if result.is_err() || cursor.history_complete {
+                break;
+            }
+        }
+        (
+            pages,
+            counting.calls.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// Compares every page, with the read-ahead on and off, over the random
+    /// accounts `seeds` with every page size and budget; returns how many
+    /// pages were compared.
+    async fn compare_read_ahead(seeds: std::ops::Range<u64>) -> usize {
+        let budgets = [
+            ONE_BLOCK_BUDGET,
+            2 * ONE_BLOCK_BUDGET + 3,
+            3 * COST_NOTE + COST_EVENTS_CHUNK + COST_BLOCK_EVENTS_QUERY - 1,
+            97,
+            250,
+            10_000,
+        ];
+        let mut compared = 0;
+        for seed in seeds {
+            let (backend, cursor) = random_scenario(seed);
+            for &max_transactions in &[1usize, 3, 100] {
+                for &budget in &budgets {
+                    let (with, _) =
+                        run_pages(&backend, cursor.clone(), max_transactions, budget, true).await;
+                    let (without, _) =
+                        run_pages(&backend, cursor.clone(), max_transactions, budget, false).await;
+                    assert_eq!(
+                        with, without,
+                        "seed {seed}, max_transactions {max_transactions}, budget {budget}"
+                    );
+                    compared += with.len();
+                }
+            }
+        }
+        compared
+    }
+
+    /// Haven fork: the read-ahead changes no page. Over random accounts,
+    /// page sizes and budgets (tight ones included, so pages end on the
+    /// budget mid-gap, mid-block and before the registration), every page
+    /// and the cursor after it are the same with it on and off.
+    #[tokio::test]
+    async fn read_ahead_returns_the_same_pages() {
+        let compared = compare_read_ahead(0..8).await;
+        assert!(compared > 100, "pages compared: {compared}");
+    }
+
+    /// The same over 300 accounts (about 30 minutes in a debug build):
+    /// `cargo test -p discovery-core --lib -- --ignored read_ahead`.
+    #[tokio::test]
+    #[ignore]
+    async fn read_ahead_returns_the_same_pages_exhaustive() {
+        let compared = compare_read_ahead(0..300).await;
+        assert!(compared > 5_000, "pages compared: {compared}");
+    }
+
+    /// Haven fork: the read-ahead saves round trips on a page that walks
+    /// many note blocks, and never adds any on a page that walks none.
+    #[tokio::test]
+    async fn read_ahead_saves_round_trips() {
+        // Thirty notes of one subchannel, one per block.
+        let mut builder = FixtureBuilder::new();
+        for index in 0..30u64 {
+            builder = builder.note(index, 100 + 10 * index, Felt::from(0x5000 + index));
+        }
+        let (backend, mut cursor) = builder.build(Some(29));
+        cursor.begin_block_number = Some(999);
+        let (with, with_calls) = run_pages(&backend, cursor.clone(), 100, 10_000, true).await;
+        let (without, without_calls) = run_pages(&backend, cursor, 100, 10_000, false).await;
+        assert_eq!(with, without);
+        // The block-events queries stay one per note block (they now go out
+        // together); the per-note refills and the per-gap withdrawal queries
+        // collapse into one notes batch and one withdrawals query.
+        assert!(
+            with_calls * 2 < without_calls,
+            "with {with_calls} round trips, without {without_calls}"
+        );
+
+        // The note sits below what the budget can scan to: nothing is read
+        // ahead beyond the head the scan reads anyway.
+        let (backend, mut cursor) = FixtureBuilder::new().note(0, 10, TX_HASH_1).build(Some(0));
+        cursor.begin_block_number = Some(999_999);
+        let (_, with_calls) = run_pages(
+            &backend,
+            cursor.clone(),
+            100,
+            COST_NOTE + COST_EVENTS_CHUNK,
+            true,
+        )
+        .await;
+        let (_, without_calls) =
+            run_pages(&backend, cursor, 100, COST_NOTE + COST_EVENTS_CHUNK, false).await;
+        assert!(
+            with_calls <= without_calls,
+            "with {with_calls}, without {without_calls}"
+        );
     }
 }
